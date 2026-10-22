@@ -1287,6 +1287,8 @@ rope_dot_pairwise: false
 compiled_trainstep_file: "" # Name of saved serialized compiled train_step, e.g. compiled_train_v5e-256.pickle
 compile_topology: '' # Target hardware version, e.g. 'v5e-256'
 compile_topology_num_slices: -1 # Number of target slices, set to a positive integer.
+compile_gpu_target_config: "" # GpuTargetConfigProto .txtpb; compile for GPUs without one (deviceless)
+compile_gpu_topology: "1x1x8" # <partitions>x<hosts>x<gpus per host> for compile_gpu_target_config
 
 # MaxText Estimator configs
 write_estimator_result: False

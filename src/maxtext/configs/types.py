@@ -3152,6 +3152,17 @@ class AOT(BaseModel):
   compiled_trainstep_file: PathStr = Field("", description="Name of saved serialized compiled train_step.")
   compile_topology: str = Field("", description="Target hardware version, e.g. 'v5e-256'.")
   compile_topology_num_slices: int = Field(-1, description="Number of target slices.")
+  compile_gpu_target_config: PathStr = Field(
+      "",
+      description=(
+          "Path to an XLA GpuTargetConfigProto text file (xla/backends/gpu/target_config/specs/*.txtpb). When set,"
+          " train_compile builds compile-only CUDA devices from it instead of requiring a GPU on this machine."
+      ),
+  )
+  compile_gpu_topology: str = Field(
+      "1x1x8",
+      description="Compile-only CUDA topology '<partitions>x<hosts>x<gpus per host>', used with compile_gpu_target_config.",
+  )
   write_estimator_result: bool = Field(False, description="Write estimator.py results in a separate file.")
 
 
@@ -5021,6 +5032,9 @@ class MaxTextConfig(
           raise ValueError("Set internal_compile_num_devices to a positive integer.")
         # User bypassing topology mappings should supply explicit device count
         return self.internal_compile_num_devices
+      if self.compile_topology and self.compile_gpu_target_config:
+        # Deviceless GPU compile: the topology string fixes the device count.
+        return prod(int(x) for x in self.compile_gpu_topology.split("x"))
       if self.compile_topology:
         spec = accelerator_to_spec_map.get_system_characteristics(self.compile_topology)
         return int(spec.devices_per_slice * self.compile_topology_num_slices)

@@ -73,7 +73,15 @@ def get_topology_mesh(config):
     ).devices
   else:
     target_hardware = accelerator_to_spec_map.get_system_characteristics(config.compile_topology)
-    if target_hardware.platform == "gpu":
+    if target_hardware.platform == "gpu" and config.compile_gpu_target_config:
+      # Deviceless: compile-only CUDA devices described by an XLA GPU target spec. Every
+      # such device reports slice_index 0, so all of them form one ICI domain.
+      with open(config.compile_gpu_target_config, encoding="utf-8") as f:
+        target_config = f.read()
+      topology_devices = get_topology_desc(
+          platform="cuda", target_config=target_config, topology=config.compile_gpu_topology
+      ).devices
+    elif target_hardware.platform == "gpu":
       # Disable sharded autotuning. This is an optimization to distribute
       # autotuning across the fleet, but can cause hangs with AoT compilation.
       os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_gpu_shard_autotuning=false"
