@@ -2270,6 +2270,75 @@ class RoutedMoE(nnx.Module):
     overflow = jnp.any(counts > buffer_size).astype(jnp.int32)
     return jax.lax.psum(overflow, tuple(self.mesh.axis_names)) > 0
 
+  def _chunked_ep_route_and_compute(
+      self,
+      x,
+      logits,
+      pre_bias_logits,
+      w0,
+      w1,
+      wo,
+      rngs,
+      input_ids,
+      forced_routed_experts,
+      per_expert_scale,
+      *,
+      compute_lb_loss,
+      bias_update_axis_names,
+      finalize_bias_updates,
+      is_batch_sharded_by_expert,
+  ):
+    """moe_ep_impl='chunked': MaxText's router, then the chunked_ep_moe dispatch/compute/combine.
+
+    Runs inside sparse_matmul's shard_map. Routing (top-k, router bias, routed scaling),
+    the load-balance loss and the bias-update counts are computed exactly as in `permute`;
+    everything after the top-k is replaced by `chunked_moe.chunked_moe`, which is dropless
+    by construction, so this path never reports an overflow.
+    """
+    import chunked_moe  # pylint: disable=import-outside-toplevel
+
+    if self.get_expert_parallelism_size() > 1 and not is_batch_sharded_by_expert:
+      raise ValueError("moe_ep_impl='chunked' needs the token batch sharded over the expert axis")
+
+    weights, selected_experts = self.get_topk(
+        logits, pre_bias_logits, rngs, input_ids, forced_routed_experts, per_expert_scale=per_expert_scale
+    )
+    lb_loss = None
+    if compute_lb_loss and self.config.load_balance_loss_weight > 0.0 and not self.is_hash_routing:
+      probs_logits = pre_bias_logits if pre_bias_logits is not None else logits
+      softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
+      lb_loss = self.load_balance_loss(selected_experts, softmax_probs)
+    bias_updates = None
+    if self.should_update_load_balance():
+      counts = calculate_expert_counts(selected_experts, self.config.num_experts, axis_names=bias_update_axis_names)
+      bias_updates = finalize_bias_updates(counts)
+
+    cfg = chunked_moe.ChunkedMoEConfig(
+        num_experts=self.config.num_experts,
+        top_k=self.num_experts_per_tok,
+        slice_size=self.config.chunked_moe_slice_size,
+        transport=self.config.chunked_moe_transport,
+        expert_compute=self.config.chunked_moe_expert_compute,
+        comm_dtype=self.config.chunked_moe_comm_dtype,
+        num_sms=self.config.chunked_moe_num_sms,
+        stripe_width=self.config.chunked_moe_stripe_width,
+    )
+    batch, seq, emb = x.shape
+    tokens = batch * seq
+    # Gate and up are stored separately in MaxText checkpoints, so they are striped here (a
+    # weight-sized copy per layer; storing them striped would remove it).
+    w_up = chunked_moe.stripe_weights(w0.astype(self.dtype), w1.astype(self.dtype), cfg.stripe_width)
+    out = chunked_moe.chunked_moe(
+        x.reshape(tokens, emb).astype(self.dtype),
+        selected_experts.reshape(tokens, -1).astype(jnp.int32),
+        weights.reshape(tokens, -1),
+        w_up,
+        wo.astype(self.dtype),
+        cfg,
+        self._expert_parallelism_name,
+    )
+    return out.reshape(batch, seq, emb), lb_loss, bias_updates, False, None, None
+
   def sparse_matmul(
       self,
       inputs,
@@ -3762,6 +3831,24 @@ class RoutedMoE(nnx.Module):
 
       def _route_and_compute(force_dropless, n_chunks=n_chunks, barrier_enabled=barrier_enabled):
         """Runs route+compute once; force_dropless=True redoes all n_chunks, not just the overflowing one(s)."""
+        if self.config.moe_ep_impl == "chunked":
+          # Always dropless, so force_dropless and the ragged-buffer chunking do not apply.
+          return self._chunked_ep_route_and_compute(
+              x,
+              logits,
+              pre_bias_logits,
+              w0,
+              w1,
+              wo,
+              rngs,
+              sharded_input_ids,
+              forced_routed_experts,
+              per_expert_scale,
+              compute_lb_loss=not use_megatron_seq_aux_loss,
+              bias_update_axis_names=bias_update_axis_names,
+              finalize_bias_updates=finalize_bias_updates,
+              is_batch_sharded_by_expert=is_batch_sharded_by_expert,
+          )
         if n_chunks <= 1 or not self.config.use_ring_of_experts:
           out, lb_loss, bias_updates, has_overflow, required_rbf, max_load_ratio, _ = _moe_body(
               x,

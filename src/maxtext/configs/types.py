@@ -1306,6 +1306,31 @@ class MoEGeneral(BaseModel):
       False,
       description="Whether to use Ring of Experts for sparse matmul expert parallelism.",
   )
+  moe_ep_impl: Literal["default", "chunked"] = Field(
+      "default",
+      description=(
+          "Expert-parallel dispatch/compute/combine implementation. 'chunked' uses the chunked_ep_moe package: a"
+          " guaranteed-dropless layer that cuts each rank's expert-sorted token stream into fixed slices, pipelines"
+          " slice dispatch with grouped-GEMM compute, and recomputes each slice inside a single backward loop."
+      ),
+  )
+  chunked_moe_transport: Literal["ragged_a2a", "nvshmem", "emulated"] = Field(
+      "ragged_a2a",
+      description=(
+          "How chunked MoE slices move between EP ranks: jax.lax.ragged_all_to_all, one-sided puts from a Mosaic GPU"
+          " kernel (NVSHMEM or XLA peer pointers), or a dense emulation for CPU tests."
+      ),
+  )
+  chunked_moe_expert_compute: Literal["reference", "fused"] = Field(
+      "reference",
+      description="Per-slice expert MLP: jax.lax.ragged_dot, or fused Mosaic GPU (Hopper) kernels.",
+  )
+  chunked_moe_slice_size: int = Field(4096, description="Rows per chunked-MoE dispatch slice.")
+  chunked_moe_comm_dtype: Optional[str] = Field(
+      None, description="Wire dtype for chunked-MoE token rows, e.g. float8_e4m3fn (per-row scaled)."
+  )
+  chunked_moe_stripe_width: int = Field(128, description="Gate/up stripe width of the striped SwiGLU weight layout.")
+  chunked_moe_num_sms: int = Field(132, description="SMs used to size Mosaic GPU grids (132 on H100 SXM).")
   te_moe_block: bool = Field(
       False,
       description="Whether to use TransformerEngine's fused EP MoEBlock for routing, dispatch, grouped GEMM, and combine.",
@@ -4407,6 +4432,24 @@ class MaxTextConfig(
           "  2. Ragged sort with ring of experts (use_ring_of_experts=True AND use_ragged_sort=True)"
       )
 
+  def _validate_chunked_moe(self):
+    """moe_ep_impl=chunked replaces sparse_matmul's dispatch, so it supports a subset of its options."""
+    problems = []
+    if not self.sparse_matmul:
+      problems.append("sparse_matmul must be True")
+    if self.use_ring_of_experts:
+      problems.append("use_ring_of_experts must be False (chunked MoE does its own dispatch)")
+    if self.ici_tensor_parallelism * self.dcn_tensor_parallelism > 1:
+      problems.append("expert tensor parallelism is not supported (tensor parallelism must be 1)")
+    if self.mlp_activations != ["silu", "linear"]:
+      problems.append(f"mlp_activations must be ['silu', 'linear'] (SwiGLU), got {self.mlp_activations}")
+    if self.mlp_bias:
+      problems.append("mlp_bias is not supported")
+    if self.decoder_block == DecoderBlockType.LLAMA4:
+      problems.append("llama4's pre-scaled inputs are not supported")
+    if problems:
+      raise ValueError("moe_ep_impl='chunked' requires: " + "; ".join(problems))
+
   def _validate_te_comm_gemm_overlap(self):
     """Validates that te_comm_gemm_overlap is used with supported settings to enable TE Collective GEMM ops."""
     te_has_distributed_env = jax.local_device_count() == 1 and jax.distributed.is_initialized()
@@ -6472,6 +6515,9 @@ class MaxTextConfig(
 
       if self.te_comm_gemm_overlap != TeCommGemmOverlapPolicy.DISABLED:
         self._validate_te_comm_gemm_overlap()
+
+    if self.moe_ep_impl == "chunked":
+      self._validate_chunked_moe()
 
     constant_bound_config = getattr(self, "constant_bound_config", None)
     if isinstance(constant_bound_config, str):
